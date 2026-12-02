@@ -1,7 +1,7 @@
 ﻿param([string]$TargetRoot, [switch]$PrepareOnly)
 $ErrorActionPreference = 'Stop'
 try {
-    if (-not $TargetRoot) { $TargetRoot = Join-Path $env:LOCALAPPDATA 'Programs\WbPetScript\0.3.2' }
+    if (-not $TargetRoot) { $TargetRoot = Join-Path $env:LOCALAPPDATA 'Programs\WbPetScript\0.3.7' }
     $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'MANIFEST.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $sourceRoot = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') + '\'
     $target = [IO.Path]::GetFullPath($TargetRoot).TrimEnd('\') + '\'
@@ -30,6 +30,8 @@ try {
     # Keep shortcut maintenance testable without touching the real desktop.
     try { & (Join-Path $PSScriptRoot 'tools\Update-Shortcut.ps1') -TargetRoot $target }
     catch { } # A blocked desktop directory does not prevent running the pet.
+    # 旧版本的宿主还占着单例互斥，不停掉的话新版本起不来，用户看到的永远是旧进程。
+    try { & (Join-Path $PSScriptRoot 'tools\Stop-StalePet.ps1') -TargetRoot $target | Out-Null } catch { }
     & (Join-Path $target 'app\Pet.ps1') -Python $python
 }
 catch {

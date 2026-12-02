@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import sqlite3
 import time
@@ -26,11 +27,41 @@ OUT_PATH = OUT_DIR / "state.json"
 CACHE_PATH = OUT_DIR / "collector-cache.json"
 CREDITS_PATH = OUT_DIR / "credits-day.json"
 AUDIT_DIR = HOME / ".workbuddy" / "audit-log"
-APPROVAL_TTL_MS = 15 * 60 * 1000
+# 会话正文另存在 projects/<项目>/<session-id>.jsonl。只读最新一条用户提问，
+# 不联网、不写回、不进诊断包；读不到就回退到会话标题。
+PROJECTS_DIR = HOME / ".workbuddy" / "projects"
+PROMPT_MAX_CHARS = 200
+# 客户端每次切换登录都会刷新账号快照（带 savedAt），据此判断"当前登录账号"。
+# sessions.user_id 把会话归属到账号，积分消耗按账号分开记账。
+ACCOUNT_ROOT = HOME / ".workbuddy"
+ACCOUNT_SNAPSHOT = ACCOUNT_ROOT / "storage" / "skeleton" / "account-snapshot.json"
+PLUGIN_ACCOUNT_DIR = ACCOUNT_ROOT / "plugin-account-state"
+# "等你确认"在审计日志里是成对落的：先一条待确认，用户点完再一条结果。
+# 客户端各模块命名不统一，必须按后缀认，只认 .needs-approval 会漏掉两类：
+#   file-safety.needs-approval / file-safety.bulk-delete.needs-approval
+#   network.ask-matched（联网确认）
+#   sensitive-protection.detected（敏感信息确认）
+PENDING_SUFFIXES = (".needs-approval", ".ask-matched", ".detected")
+# 对应的"已决定"事件。allowed 不是决策——allow-listed / sandbox-executed 只是放行记录，
+# 拿它清挂起项会把真正还在等的确认误判成已处理。
+DECIDED_SUFFIXES = (".approved", ".denied", ".rejected", ".expired",
+                    ".approval-resolved", ".approval-timeout", ".protection-applied")
+DECIDED_VALUES = {"approved", "denied", "rejected", "expired"}
+# 会话已经结束，挂起的确认就没有意义了。历史日志里有 6 条审批因为客户端中途退出
+# 而永远没有结果事件，靠这个判据收尾，而不是靠时间。
+FINISHED_STATUSES = {"completed", "archived", "error", "deleted"}
+# 旧版 15 分钟 TTL 会让"还挂着的请求"在界面上等待、桌宠却回落到待命；
+# 跨零点由"连前一天的日志一起读"兜住。
+APPROVAL_TTL_MS = 24 * 60 * 60 * 1000
+# WorkBuddy 5.12 起主进程改名 WorkBuddy-app.exe，旧版是 WorkBuddy.exe。
+# 两个都认，客户端自动更新后不再误判成"WorkBuddy 没打开"。
+WORKBUDDY_PROCESS_NAMES = {"workbuddy.exe", "workbuddy-app.exe"}
 
 # 审计日志增量读取状态：path -> {off, pending, decided}
 _audit_state: dict[str, dict] = {}
 _audit_day = ""
+# 每个会话只在增量新行里更新一次正文，避免每轮重扫几十 KB 的 jsonl。
+_prompt_state: dict[str, dict] = {}
 
 # 只关心最近一段时间还在活动的会话，避免把一个月前的任务当成"刚刚完成"
 WATCH_WINDOW = timedelta(hours=12)
@@ -84,32 +115,69 @@ def _credits(raw: str | None) -> float:
         return 0.0
 
 
-def pending_approvals(now_ms: int) -> list[dict]:
+def _audit_files(day) -> list[Path]:
+    """某一天的审计日志：主文件 + 轮转分段（2026-11-30.1.jsonl）+ spool 新段。
+
+    spool 文件名带进程号（audit-spool-15564-2026-11-30.jsonl），客户端重启后会换
+    一个新段，按 *{day}*.jsonl 匹配才不会漏。
+    """
+    out = [p for p in sorted(AUDIT_DIR.glob(f"{day}*.jsonl"))
+           if p.is_file() and p.name != "manifest.jsonl"]
+    spool = AUDIT_DIR / "spool"
+    if spool.is_dir():
+        out.extend(p for p in sorted(spool.glob(f"*{day}*.jsonl")) if p.is_file())
+    return out
+
+
+def _pending_label(event_type: str, params: dict) -> tuple[str, str]:
+    """给待确认项一个能读懂的名字：域名 / 文件名 / 命令片段。"""
+    kind = event_type.split(".")[0]
+    target = str(params.get("target") or "").strip()
+    if target:
+        return kind, target[:40]
+    for key in ("paths", "targets"):
+        raw = str(params.get(key) or "").strip()
+        if raw:
+            first = raw.split(",")[0].strip().replace("\\", "/")
+            name = os.path.basename(first.rstrip("/"))
+            if name:
+                return kind, name[:40]
+    command = str(params.get("command") or "").strip()
+    if command:
+        return kind, " ".join(command.split())[:40]
+    preview = str(params.get("contentPreview") or "").strip()
+    if preview:
+        return kind, "敏感内容 " + preview[:24]
+    return kind, kind
+
+
+def pending_approvals(now_ms: int, session_status: dict[str, str] | None = None) -> list[dict]:
     """从审计日志里找"正等你点确认"的请求。
 
     WorkBuddy 不把待确认状态写进数据库，但会在 audit-log 里成对落两条：
-      <category>.needs-approval（decision=info） → <category>.approved/denied
+      待确认（decision=info） → 已决定（approved / denied / resolved）
     同一个 toolCallId 只有前者没有后者，就是还挂着。用增量读文件的方式跟，避免整份重扫。
+
+    session_status 传入全部会话的状态：会话已经结束的挂起项不再提醒，否则客户端崩溃
+    留下的"孤儿确认"会一直挂在桌宠上。
     """
     from datetime import date
 
     global _audit_day
-    day = date.today().isoformat()
+    today = date.today()
+    day = today.isoformat()
     if day != _audit_day:
         _audit_state.clear()
         _audit_day = day
 
-    files = []
-    main = AUDIT_DIR / f"{day}.jsonl"
-    if main.exists():
-        files.append(main)
-    spool = AUDIT_DIR / "spool"
-    if spool.is_dir():
-        files.extend(sorted(spool.glob(f"audit-spool-*-{day}.jsonl")))
+    files = _audit_files(today) + _audit_files(today - timedelta(days=1))
+    alive = {str(p) for p in files}
+    for key in list(_audit_state):         # 清掉已经不存在的文件
+        if key not in alive:
+            _audit_state.pop(key, None)
 
     for path in files:
-        key = str(path)
-        st = _audit_state.setdefault(key, {"off": 0, "pending": {}, "decided": set()})
+        st = _audit_state.setdefault(str(path), {"off": 0, "pending": {}, "decided": set()})
         try:
             size = path.stat().st_size
             if size < st["off"]:                      # 文件被截断/轮转，重头读
@@ -132,46 +200,54 @@ def pending_approvals(now_ms: int) -> list[dict]:
                 except Exception:
                     continue
                 tid = d.get("toolCallId")
-                et = d.get("eventType") or ""
+                et = str(d.get("eventType") or "")
                 if not tid or not et:
-                    continue
-                if et.endswith(".needs-approval"):
-                    params = d.get("messageParams") or {}
-                    raw_paths = str(params.get("paths") or params.get("command") or "")
-                    first = raw_paths.split(",")[0].strip()
+                    continue                          # 无 ID 的事件无法配对，跳过
+                if et.endswith(PENDING_SUFFIXES):
+                    kind, label = _pending_label(et, d.get("messageParams") or {})
                     st["pending"][tid] = {
                         "ts": int(d.get("timestamp") or 0),
-                        "kind": et.split(".")[0],
-                        "label": os.path.basename(first) if first else et.split(".")[0],
+                        "kind": kind,
+                        "label": label,
+                        "session_id": str(d.get("sessionId") or ""),
                     }
-                elif str(d.get("decision") or "info") not in ("info", "none", ""):
+                elif et.endswith(DECIDED_SUFFIXES) or \
+                        str(d.get("decision") or "") in DECIDED_VALUES:
                     st["decided"].add(tid)
+                    st["pending"].pop(tid, None)
         except Exception:
             continue
-
-    # 清掉已经不存在的文件
-    for key in list(_audit_state):
-        if key not in [str(f) for f in files]:
-            _audit_state.pop(key, None)
 
     merged: dict[str, dict] = {}
     decided: set[str] = set()
     for st in _audit_state.values():
         merged.update(st["pending"])
         decided |= st["decided"]
+    for tid in decided:                        # 决策事件可能落在另一个文件里
+        merged.pop(tid, None)
 
-    out = [v for tid, v in merged.items()
-           if tid not in decided and now_ms - v["ts"] < APPROVAL_TTL_MS]
+    out = []
+    for v in merged.values():
+        if now_ms - v["ts"] >= APPROVAL_TTL_MS:
+            continue
+        sid = v["session_id"]
+        if sid and session_status is not None:
+            status = str(session_status.get(sid) or "").lower()
+            if not status or status in FINISHED_STATUSES:
+                continue
+        out.append(v)
     out.sort(key=lambda x: x["ts"], reverse=True)
     return out
 
 
-def update_daily_credits(totals: dict[str, float]) -> tuple[float, str]:
-    """按日累计积分。
+def update_daily_credits(totals_by_account: dict[str, dict[str, float]],
+                         current_id: str = "") -> tuple[float, str, dict]:
+    """按账号、按日累计积分。
 
-    workbuddy.db 里只有"每个会话累计消耗"，没有单条请求的时间，无法按天回溯。
-    所以这里用增量记账：每轮记下各会话的累计值，今天新增 = 本轮累计 - 上轮累计，
-    累加到 credits-day.json。跨天自动清零。统计起点记在 since 里，前端要如实标注。
+    workbuddy.db 里只有"每个会话累计消耗"，没有单条请求的时间，也没有账号维度。
+    所以先按 sessions.user_id 分组，再对每组做增量记账：今天新增 = 本轮累计 - 上轮累计。
+    各账号互不串账，跨天各自清零。credits-day.json 用 accounts 按 uid 存放；
+    读到旧版单账本结构时整份重建，不把合并的 today 归到任何一个账号。
     """
     from datetime import date
     today = date.today().isoformat()
@@ -186,19 +262,28 @@ def update_daily_credits(totals: dict[str, float]) -> tuple[float, str]:
     except Exception:
         state = {}
 
-    if state.get("date") != today:
-        state = {"date": today, "base": totals, "today": 0.0, "since": now_iso}
-    else:
-        base = state.get("base") or {}
-        added = 0.0
-        for sid, tot in totals.items():
-            prev = float(base.get(sid, 0) or 0)
-            if tot > prev:           # 库被清理导致变小时不记负数，直接重设基线
-                added += tot - prev
-        state["today"] = round(float(state.get("today", 0) or 0) + added, 2)
-        state["base"] = totals
-        state.setdefault("since", now_iso)
+    accounts = state.get("accounts")
+    if state.get("date") != today or not isinstance(accounts, dict):
+        accounts = {}
+        state = {"date": today, "accounts": accounts}
 
+    for uid, totals in totals_by_account.items():
+        entry = accounts.get(uid)
+        if not isinstance(entry, dict):
+            entry = {"base": totals, "today": 0.0, "since": now_iso}
+        else:
+            base = entry.get("base") or {}
+            added = 0.0
+            for sid, tot in totals.items():
+                prev = float(base.get(sid, 0) or 0)
+                if tot > prev:           # 库被清理导致变小时不记负数，直接重设基线
+                    added += tot - prev
+            entry["today"] = round(float(entry.get("today", 0) or 0) + added, 2)
+            entry["base"] = totals
+            entry.setdefault("since", now_iso)
+        accounts[uid] = entry
+
+    state["accounts"] = accounts
     try:
         CREDITS_PATH.parent.mkdir(parents=True, exist_ok=True)
         content = json.dumps(state, ensure_ascii=False)
@@ -208,7 +293,129 @@ def update_daily_credits(totals: dict[str, float]) -> tuple[float, str]:
             os.replace(tmp, CREDITS_PATH)
     except Exception:
         pass
-    return round(float(state.get("today", 0) or 0), 2), str(state.get("since", ""))
+
+    summary = {uid: {"today": round(float(e.get("today", 0) or 0), 2),
+                     "since": str(e.get("since", ""))} for uid, e in accounts.items()}
+    cur = accounts.get(current_id) or {}
+    return (round(float(cur.get("today", 0) or 0), 2),
+            str(cur.get("since", "")), summary)
+
+
+def _clean_prompt(text: str) -> str:
+    """从一条 user message 里取出真正的问题正文，压成单行并截断。"""
+    match = re.search(r"<user_query>(.*?)</user_query>", text, re.S)
+    if match:
+        text = match.group(1)
+    else:
+        text = re.sub(r"<system-reminder\b[^>]*>.*?</system-reminder>", "", text,
+                      flags=re.S | re.I)
+    return " ".join(text.split())[:PROMPT_MAX_CHARS]
+
+
+def _find_session_file(session_id: str, cwd: str = "") -> Path | None:
+    """按 cwd 推出的项目目录优先，找不到再在 projects 下按会话 ID 搜。"""
+    if not session_id:
+        return None
+    if cwd:
+        slug = cwd.replace("\\", "/").strip("/").lower().replace(":", "")
+        candidate = PROJECTS_DIR / slug.replace("/", "-") / f"{session_id}.jsonl"
+        if candidate.is_file():
+            return candidate
+    try:
+        hits = sorted(PROJECTS_DIR.glob(f"*/{session_id}.jsonl"))
+        if hits:
+            return hits[0]
+    except Exception:
+        pass
+    return None
+
+
+def latest_user_prompt(session_id: str, cwd: str = "") -> str:
+    """增量读会话 jsonl，返回最近一条用户提问的正文；失败时保留上次结果。"""
+    if not session_id:
+        return ""
+    st = _prompt_state.setdefault(session_id, {"path": None, "offset": 0, "text": ""})
+    path = st["path"]
+    if path is None or not path.is_file():
+        path = _find_session_file(session_id, cwd)
+        st.update(path=path, offset=0, text="")
+    if path is None:
+        return ""
+    try:
+        size = path.stat().st_size
+        if size < st["offset"]:                 # 文件被截断/轮转，重头读
+            st.update(offset=0, text="")
+        if size == st["offset"]:
+            return st["text"]
+        with open(path, "rb") as fh:
+            fh.seek(st["offset"])
+            data = fh.read()
+        cut = data.rfind(b"\n")
+        if cut < 0:                             # 最后一行还没写完
+            return st["text"]
+        st["offset"] += cut + 1
+        for raw in data[:cut + 1].splitlines():
+            try:
+                entry = json.loads(raw.decode("utf-8", "ignore"))
+            except Exception:
+                continue
+            if entry.get("type") != "message" or entry.get("role") != "user":
+                continue
+            for part in entry.get("content") or []:
+                if isinstance(part, dict) and part.get("type") in ("input_text", "text"):
+                    value = part.get("text")
+                    if value:
+                        st["text"] = _clean_prompt(value)
+    except Exception:
+        pass
+    return st["text"]
+
+
+def _read_account_snapshot() -> dict:
+    try:
+        data = json.loads(ACCOUNT_SNAPSHOT.read_text(encoding="utf-8"))
+        primary = data.get("primary") if isinstance(data, dict) else None
+        return primary if isinstance(primary, dict) else {}
+    except Exception:
+        return {}
+
+
+def current_account(owners: dict[str, str], recent_ids: list[str]) -> tuple[str, dict]:
+    """当前登录账号：优先账号快照的 uid，读不到再退回最近活动会话所属账号。"""
+    snapshot = _read_account_snapshot()
+    uid = str(snapshot.get("uid") or "")
+    if not uid:
+        try:
+            files = sorted(PLUGIN_ACCOUNT_DIR.glob("*.json"),
+                           key=lambda p: p.stat().st_mtime, reverse=True)
+            if files:
+                uid = files[0].stem
+        except Exception:
+            pass
+    if uid:
+        return uid, snapshot
+    for sid in recent_ids:
+        owner = owners.get(sid)
+        if owner:
+            return owner, {}
+    return "", snapshot
+
+
+def account_label(uid: str, snapshot: dict) -> str:
+    """给账号一个可读短名：企业名 > user-<uid>-personal/企业后缀 > uid 前缀。"""
+    if not uid:
+        return ""
+    if snapshot.get("uid") == uid:
+        name = str(snapshot.get("enterpriseName") or "").strip()
+        if name:
+            return (name.replace("WorkBuddy", "").strip() or name)[:12]
+    try:
+        for d in ACCOUNT_ROOT.glob(f"user-{uid}-*"):
+            suffix = d.name[len("user-") + len(uid) + 1:]
+            return "个人版" if suffix.lower() == "personal" else "企业版"
+    except Exception:
+        pass
+    return uid[:8]
 
 
 def _ms(ts) -> int:
@@ -229,6 +436,8 @@ def collect(pid_running: bool = True) -> dict:
 
     sessions: list[dict] = []
     usage_by_id: dict[str, dict] = {}
+    owner_by_id: dict[str, str] = {}
+    status_by_id: dict[str, str] = {}
     event = None
 
     if not DB_PATH.is_file():
@@ -271,6 +480,16 @@ def collect(pid_running: bool = True) -> dict:
                     "updated_at": _ms(u["updated_at"]),
                     "credits": _credits(u["credit_json"]),
                 }
+            # user_id 是较新版本才有的列；缺列时全部归入 unknown，不报错。
+            # 顺手取全部会话的状态：判断"挂起的确认是否还有意义"要用完整清单，
+            # 不能只看上面 LIMIT 12 的最近会话。
+            if "user_id" in columns:
+                for o in conn.execute("SELECT id, user_id, status FROM sessions"):
+                    owner_by_id[o["id"]] = o["user_id"] or ""
+                    status_by_id[o["id"]] = str(o["status"] or "")
+            else:
+                for o in conn.execute("SELECT id, status FROM sessions"):
+                    status_by_id[o["id"]] = str(o["status"] or "")
         finally:
             conn.close()
 
@@ -313,10 +532,21 @@ def collect(pid_running: bool = True) -> dict:
     active = next((s for s in sessions if s["status"] == "working"), None)
     if active is None:
         active = sessions[0] if sessions else None
+    if active:
+        active["prompt"] = latest_user_prompt(active["id"], active["cwd"])
 
-    pend = pending_approvals(now_ms)
-    totals = {sid: round(u["credits"], 2) for sid, u in usage_by_id.items()}
-    credits_today, credits_since = update_daily_credits(totals)
+    pend = pending_approvals(now_ms, status_by_id)
+    totals_by_account: dict[str, dict[str, float]] = {}
+    for sid, u in usage_by_id.items():
+        uid = owner_by_id.get(sid) or "unknown"
+        totals_by_account.setdefault(uid, {})[sid] = round(u["credits"], 2)
+    current_id, snapshot = current_account(owner_by_id, [s["id"] for s in sessions])
+    # Legacy databases cannot attribute usage to an account. Keep their observed
+    # total visible without labelling it as the signed-in account's consumption.
+    if not any(owner_by_id.values()):
+        current_id, snapshot = "unknown", {}
+    credits_today, credits_since, account_summary = update_daily_credits(totals_by_account, current_id)
+    label = account_label(current_id, snapshot) if current_id != "unknown" else ""
     active_usage = usage_by_id.get(active["id"]) if active else None
 
     return {
@@ -329,6 +559,9 @@ def collect(pid_running: bool = True) -> dict:
             "session_credits": (active_usage or {}).get("credits", 0.0),
             "credits_today": credits_today,
             "credits_since": credits_since,
+            "account_id": current_id,
+            "account_label": label,
+            "accounts": account_summary,
         },
         "recent": sessions[:5],
         "pending": {
@@ -391,7 +624,7 @@ def _processes() -> dict[int, str]:
 
 def _workbuddy_running() -> bool:
     try:
-        return any(name.lower() == "workbuddy.exe" for name in _processes().values())
+        return any(name.lower() in WORKBUDDY_PROCESS_NAMES for name in _processes().values())
     except Exception:
         return True
 

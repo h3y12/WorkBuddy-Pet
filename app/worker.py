@@ -75,7 +75,7 @@ def main():
                     last_process_check = time.monotonic()
                 state = collector.collect(pid_running=running)
                 atomic_state(collector.OUT_PATH, state)
-                atomic_state(status, {'ts':state['ts'], 'error':'', 'version':'0.3.1-script'})
+                atomic_state(status, {'ts':state['ts'], 'error':'', 'version':'0.3.7-script'})
             except Exception as error:
                 diagnostic = {'ts':int(time.time()*1000), 'stale':True,
                               'error':type(error).__name__}

@@ -9,7 +9,7 @@
 $ErrorActionPreference = 'Stop'
 $script:canWriteTestConfig = $PSBoundParameters.ContainsKey('ConfigPath')
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms, System.Drawing
-$script:version = '0.3.2-script'
+$script:version = '0.3.7-script'
 if (-not $Python) { $Python = Join-Path (Split-Path $PSScriptRoot -Parent) 'runtime\pythonw.exe' }
 if (-not $DataRoot) { $DataRoot = Join-Path $env:LOCALAPPDATA 'WbPet' }
 if (-not $ConfigPath) { $ConfigPath = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'WbPet\config.json' }
@@ -191,11 +191,18 @@ function Apply-State($state) {
     $active=Field $state 'active'
     $status=Field $active 'status' 'idle'
     $title=Field $active 'title' '暂无任务'
+    # 优先显示最近一条用户提问正文；读不到时回退到会话标题。
+    $prompt=Field $active 'prompt' ''
+    if (-not $prompt) { $prompt=$title }
     $usage=Field $state 'usage'
     $size=[double](Field $usage 'session_size' 0)
     $ratio=0.0
     if ($size -gt 0) { $ratio=[double](Field $usage 'session_used' 0)/$size }
-    $usageText=('上下文 {0:0.0}%  ·  已观测使用 {1:0.##} 积分' -f (100*$ratio),[double](Field $usage 'credits_today' 0))
+    $accountLabel=[string](Field $usage 'account_label' '')
+    $creditLabel=$(if ($accountLabel) { $accountLabel+'今日 ' } else { '已观测使用 ' })
+    $usageText=('上下文 {0:0.0}%  ·  {1}{2:0.##} 积分' -f (100*$ratio),$creditLabel,[double](Field $usage 'credits_today' 0))
+    $since=[string](Field $usage 'credits_since' '')
+    $script:ui.UsageText.ToolTip=$(if ($since) { '统计起点 '+$since } else { $null })
     $event=Field $state 'event'
     if ($null -ne $event) {
         $seq=[long](Field $event 'seq' 0)
@@ -211,8 +218,8 @@ function Apply-State($state) {
     $count=[int](Field $pending 'count' 0)
     if ($count -gt $script:lastPending) { Notify 'WorkBuddy 等你确认' (Field $pending 'label' '有操作等待确认') }
     $script:lastPending=$count
-    if ($count -gt 0) { Show-State 'confirm' '等你确认' (Field $pending 'label' $title) $usageText $ratio '?'; return }
-    if ($status -eq 'working') { Show-State 'working' '正在干活' $title $usageText $ratio; return }
+    if ($count -gt 0) { Show-State 'confirm' '等你确认' (Field $pending 'label' $prompt) $usageText $ratio '?'; return }
+    if ($status -eq 'working') { Show-State 'working' '正在干活' $prompt $usageText $ratio; return }
     if ($status -eq 'error') { Show-State 'error' '任务出错' $title $usageText $ratio '!'; return }
     if ([DateTime]::Now -lt $script:doneUntil) {
         if ($script:eventType -eq 'error') { Show-State 'error' '任务出错' $script:eventTitle $usageText $ratio '!' }
@@ -220,8 +227,8 @@ function Apply-State($state) {
         return
     }
     $unread=[int](Field $active 'unread' 0)
-    if ($unread -gt 0) { Show-State 'unread' '有未读结果' $title $usageText $ratio $(if($unread -gt 9){'9+'}else{[string]$unread}); return }
-    Show-State 'idle' '待命' ('上次：'+$title) $usageText $ratio
+    if ($unread -gt 0) { Show-State 'unread' '有未读结果' $prompt $usageText $ratio $(if($unread -gt 9){'9+'}else{[string]$unread}); return }
+    Show-State 'idle' '待命' ('上次：'+$prompt) $usageText $ratio
 }
 function Find-WorkBuddy {
     foreach ($key in @('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WorkBuddy.exe','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WorkBuddy.exe')) {
@@ -258,7 +265,8 @@ function Tick {
         Start-Collector
         if (([DateTime]::Now-$script:lastProcessCheck).TotalSeconds -ge 2) {
             $script:lastProcessCheck=[DateTime]::Now
-            $processes=@(Get-Process -Name WorkBuddy -ErrorAction SilentlyContinue)
+            # 5.12 起主进程名是 WorkBuddy-app，旧版是 WorkBuddy；两个都要认。
+            $processes=@(Get-Process -Name WorkBuddy,WorkBuddy-app -ErrorAction SilentlyContinue)
             if ($processes.Count -gt 0) { $script:hasSeenWorkBuddy=$true; $script:misses=0 }
             elseif ($script:hasSeenWorkBuddy) { $script:misses++ }
             if (-not $Stay -and $script:misses -ge 3 -and [DateTime]::Now -gt $script:graceUntil) { $script:window.Close(); return }
@@ -337,7 +345,7 @@ try {
         $created=$false
         $script:mutex=[Threading.Mutex]::new($true,'Local\WbPet.SingleInstance.v1',[ref]$created)
         if (-not $created) {
-            [System.Windows.MessageBox]::Show('已有桌宠正在运行，请先从托盘菜单退出旧版。','WorkBuddy 桌宠') | Out-Null
+            [System.Windows.MessageBox]::Show(('桌宠已经在运行（'+$script:version+'）。要重启请先从托盘菜单退出，再双击快捷方式。'),'WorkBuddy 桌宠') | Out-Null
             return
         }
         [IO.Directory]::CreateDirectory($DataRoot) | Out-Null
@@ -371,6 +379,22 @@ try {
         $state=[pscustomobject]@{ts=[DateTimeOffset]::Now.ToUnixTimeMilliseconds();db_ok=$true;app_running=$true;active=[pscustomobject]@{title='脚本版测试任务';status='working';unread=0};usage=[pscustomobject]@{session_used=250;session_size=1000;credits_today=1.25};pending=[pscustomobject]@{count=0;label=''}}
         Apply-State $state
         if ($script:kind -ne 'working') { throw 'working state failed' }; $passed.Add('working')
+        $state.active | Add-Member -NotePropertyName prompt -NotePropertyValue '桌宠显示提问正文'
+        Apply-State $state
+        if ($script:ui.TitleText.Text -ne '桌宠显示提问正文' -or $script:ui.TitleText.ToolTip -ne '桌宠显示提问正文') { throw 'prompt display failed' }
+        $passed.Add('prompt overrides title')
+        $state.active.prompt=''
+        Apply-State $state
+        if ($script:ui.TitleText.Text -ne '脚本版测试任务') { throw 'prompt fallback failed' }
+        $passed.Add('prompt fallback to title')
+        $state.active.PSObject.Properties.Remove('prompt')
+        $state.usage | Add-Member -NotePropertyName account_label -NotePropertyValue '教育公益版'
+        $state.usage.credits_today=12.5
+        Apply-State $state
+        if (-not $script:ui.UsageText.Text.Contains('教育公益版今日 12.5 积分')) { throw 'per-account credit label failed' }
+        $passed.Add('per-account credit label')
+        $state.usage.PSObject.Properties.Remove('account_label')
+        $state.usage.credits_today=1.25
         foreach ($fontSize in @(10.0,11.0,18.0)) {
             $script:cfg.FontSize=$fontSize
             Apply-Configuration

@@ -1,5 +1,73 @@
 # 脚本版验证记录
 
+## 0.3.7，2026-12-02
+
+修“更新版本后双击快捷方式仍跑旧版”。根因不是快捷方式指错，而是单实例互斥：`Local\WbPet.SingleInstance.v1` 被旧版本的宿主占着，`Launch.ps1` 铺完新文件、改完快捷方式，再启动新实例时被顶回去，用户看到的始终是那个没变过的旧进程。
+
+新增 `tools/Stop-StalePet.ps1`：按命令行里的 `WbPetScript\<版本>\app\Pet.ps1` 找出运行中的宿主，只停版本目录与目标不一致的那些，然后轮询到宿主和它拉起的 `worker.py` 都消失（采集器每 0.8 秒查一次父进程，宿主没了才退）。同版本一律不动，避免杀掉用户正在用的实例。
+
+验证：
+
+- 用假版本目录 `WbPetScript\9.9.9\app\Pet.ps1`（内容只有 `Start-Sleep`）模拟“旧版在跑”。`-DryRun` 只报告 `would stop 9.9.9`，没有列出正在运行的 0.3.6。
+- 实际执行：两个 9.9.9 进程被停，耗时 757 ms，0.3.6 宿主（PID 22032）与采集器仍在。
+- 同版本场景直接返回，不做任何停止动作。
+
+未验证：跨版本真实升级的端到端（要停掉用户正在使用的实例才能测）；`worker.py` 卡在采集环节时会比 0.8 秒更晚退出，等待上限 8 秒后放弃，此时新实例可能报 `collector_port_busy`。
+
+## 0.3.6，2026-12-02
+
+修"等你确认"提醒失效（表现为面板回落到"待命"）。逐条核对了本机审计日志 72 个文件、147 条待确认事件后确认是四个叠加原因，不是单一 bug。
+
+- 事件名不统一：除 `file-safety.needs-approval`、`file-safety.bulk-delete.needs-approval` 外，还有 `network.ask-matched`（联网确认）和 `sensitive-protection.detected`（敏感信息确认）两类等待事件。旧代码只判 `.needs-approval`，后两类从来没进过提醒。改为按后缀集合 `PENDING_SUFFIXES` 识别，"已决定"按 `DECIDED_SUFFIXES`（`approved`/`denied`/`rejected`/`expired`/`approval-resolved`/`approval-timeout`/`protection-applied`）加 `DECIDED_VALUES` 识别。
+- "已决定"判定过宽：旧逻辑只要 `decision` 不是 `info/none/空` 就算已处理，于是 `allowed`（`allow-listed`、`sandbox-executed`）也会清掉挂起项。实测历史日志中 `allowed` 与待确认事件的 `toolCallId` 没有重合，所以这条不是本次的实际触发原因，但仍是错误逻辑，已收窄；新增测试锁定"`allowed` 不清 pending、`denied` 清 pending"。
+- 15 分钟过期窗口：挂起超过 15 分钟的确认会从提醒里消失，而客户端界面上仍在等。改为 `APPROVAL_TTL_MS = 24h`，用真实日志验证 60 分钟后仍能报出。
+- 跨零点丢失：旧逻辑只读当天文件，23:5x 发起、00:0x 仍未处理的确认在跨天后直接消失。改为 `_audit_files()` 同时读今天与昨天的主日志、轮转分段（`2026-11-30.1.jsonl`）和 `spool/*{day}*.jsonl`。
+- 孤儿确认收尾：历史上有 6 条待确认事件因客户端中途退出而没有结果事件，所属会话现在是 archived/completed/active。新增 `session_status` 判据：会话状态为 `completed/archived/error/deleted` 或已不存在时不再提醒；`working/active` 保留。状态表在只读事务里全表查 `SELECT id, user_id, status FROM sessions`，不受 `LIMIT 12` 限制。
+- 标签更可读：联网确认显示域名（`python123.io`），文件确认显示文件名，批量删除显示目标目录名，敏感信息显示脱敏预览；命令类超长时截 40 字。
+- 38 项 Python 测试（新增 9 项：超 15 分钟仍提醒、`allowed` 不清 pending、`denied` 清 pending、`ask-matched` 识别与配对、`detected` → `approval-resolved`、批量删除识别、会话结束丢弃、spool 段读取、collect 端到端 pending）+ 39 项界面检查通过。
+- 真实数据验证（只读、写路径指向临时目录）：当前库 `pending=0` 正确（01:29 那条已审批）；把 11-20 真实日志副本当作当天日志回放，`network.ask-matched` 被识别为 `python123.io`，60 分钟后仍为 1 条。核对结果为"待确认事件全部有配对决策"，说明当前无挂起项。
+- 版本升到 0.3.6-script，安装目录 `WbPetScript\0.3.6`，右键菜单版本号同步。
+
+未验证：`network.ask-matched` 在用户点"拒绝"时的结果事件名（历史日志中只有 `approved`）；`sensitive-protection.detected` 存在 `toolCallId` 为空的情况（这类事件无法配对，按设计跳过）。
+
+## 0.3.5，2026-11-30
+
+按登录账号分开统计今日积分消耗。起因：本机 `sessions.user_id` 明确分两个账号（教师公益版 10 个会话 / 个人版 140 个会话），而旧 `update_daily_credits()` 把全部会话的累计消耗增量混进一个 `today`，切账号后互相串账。
+
+- 分组：在只读事务里全表查 `SELECT id, user_id FROM sessions`（`session_usage` 遍历的是全部会话，不能只靠 `LIMIT 12` 的列表）；缺 `user_id` 列时全部归 `unknown`，不报错。
+- 当前账号：`~/.workbuddy/storage/skeleton/account-snapshot.json` 的 `primary.uid`，该文件每次切换登录会刷新 `savedAt`（实测 11-30 15:18 更新）；读不到时依次退回 `plugin-account-state/*.json` 中 mtime 最新的 uid、最近活动会话的 user_id。
+- 账号简称：当前账号用 `enterpriseName` 去掉 "WorkBuddy" 前缀（→"教育公益版"）；其他账号按 `~/.workbuddy/user-<uid>-personal` / `-<企业ID>` 目录后缀标"个人版"/"企业版"；都没有则用 uid 前 8 位。
+- `credits-day.json` 结构从单账本 `date/base/today/since` 改为 `date/accounts/<uid>/{base,today,since}`。读到旧结构时整份重建，不把合并的 999 之类旧 today 归给任何账号；各账号今日消耗从升级时刻起算，`since` 如实标注，面板 ToolTip 显示。
+- 面板 UsageText 改为"上下文 X% · <账号>今日 Y 积分"，无账号信息时回退到原来的"已观测使用"。state 里另附 `accounts` 各账号摘要，供诊断查看。
+- 29 项 Python 测试（新增分账号互不串账、旧账本重建、快照/兜底判定、目录名标签、collect 端到端分组）+ 39 项界面检查通过。真实库隔离账本自检：两个 uid 各自成账，当前账号识别为 `12668ef7…`/教育公益版。
+- 版本升到 0.3.5-script，安装目录 `WbPetScript\0.3.5`，右键菜单版本号同步。
+
+未验证：客户端在同一天反复快速切换账号时快照刷新的即时性；`user_id` 为 NULL 的历史会话会归到 `unknown` 独立成账。
+
+## 0.3.4，2026-11-29
+
+把面板标题行的会话名称换成最近一条用户提问正文。数据源是 `~/.workbuddy/projects/<项目>/<会话ID>.jsonl`，结构为每行一条记录：`type=message`、`role=user`、`content[]` 里 `input_text.text` 是正文。
+
+- 项目目录用 `sessions.cwd` 转 slug 定位（如 `E:/codes/wb-pet` → `e-codes-wb-pet`），找不到再按会话 ID 在 `projects/*/` 下搜。
+- 清洗规则：优先取 `<user_query>...</user_query>` 之间的内容；没有该标签时剥掉 `<system-reminder>` 块；空白压成单行，截断到 200 字。避免把注入的上下文当成用户消息显示。
+- 增量读：每个会话记住文件偏移，只读新增的完整行；文件被截断时从头重读；解析失败保留上次正文。只读打开，不写回。
+- 面板 `TitleText` 已有 `TextTrimming=CharacterEllipsis` 和 ToolTip，长正文自动裁剪、悬停看全。新增界面检查两项：有 `prompt` 时显示正文、无 `prompt` 时回退标题。
+- 诊断 ZIP 只写 `diagnostic.json`，不含 `state.json`，正文不会进诊断包。
+- 23 项 Python 测试 + 38 项界面检查通过。版本升到 0.3.4-script，安装目录 `WbPetScript\0.3.4`，右键菜单版本号同步。
+
+未验证：WorkBuddy 改变会话 jsonl 的存放路径或消息结构后需要重新适配。
+
+## 0.3.3，2026-11-29
+
+适配 WorkBuddy 5.12.1 主进程改名 `WorkBuddy-app.exe`。实测本机进程为 `WorkBuddy-app`（`D:\Program Files\WorkBuddy\versions\5.12.1\WorkBuddy-app.exe`），旧代码在 `collector._workbuddy_running()` 与 `Pet.ps1` 的 `Get-Process -Name WorkBuddy` 两处精确匹配 `workbuddy.exe`，导致 `state.json` 里 `app_running=false`，界面显示"等待 WorkBuddy"，且 90 秒后采集器自行退出。
+
+- 用真实本机库做只读取证：`collector.py --once` 能正常读到当前会话、用量与 `db_ok=true`，仅 `app_running=false`，确认账号切换后数据库路径 `~/.workbuddy/workbuddy.db` 未变，问题只在进程名判定。
+- 修复：`collector.py` 用 `WORKBUDDY_PROCESS_NAMES` 同时识别新旧进程名；`Pet.ps1` 改为 `Get-Process -Name WorkBuddy,WorkBuddy-app`。不误认 `WorkBuddyUpdateService.exe`。
+- 新增 Python 测试 `test_workbuddy_process_names_old_and_new`，覆盖新旧名称、大小写与干扰进程；随包运行时全量测试与界面检查通过。
+- 版本升到 0.3.3-script，安装目录改到 `WbPetScript\0.3.3`，快捷方式登记制照旧就地更新。
+
+未验证：其他 WorkBuddy 后续版本再次改名的情况。
+
 ## 0.3.2，2026-11-20
 
 新增空闲自动隐藏：默认 30 分钟没有新任务就把桌宠收起，来了新任务或等你确认的请求再自动露面。时长 1–240 分钟可调，右键菜单可整体关闭，开关和时长写进配置文件。
@@ -49,3 +117,8 @@ VBS、PowerShell 和原生 DLL 都可能被系统策略限制。启动器只为�
 发布包不生成自己的未知发布者 EXE，不要求用户购买代码签名，不要求安装 SDK、Python 或额外 .NET 运行时。此结论与目标机器是否允许脚本执行是不同事项。
 
 代码可在包内直接查看，原 C# 仓库未被本次重构覆盖。个人配置兼容原 WbPet 配置，第一次使用前需从托盘退出旧桌宠以释放共享单例与端口。
+
+
+## 2026-12-02 审查补充
+
+旧数据库缺少账号归属时保留未归属的已观测积分，不套用当前账号名称。升级停止旧进程限制在当前 Windows 会话内，并跳过启动器自身。仅新包 Start.vbs 执行升级接管，快捷方式仍直接启动其指向的版本。
