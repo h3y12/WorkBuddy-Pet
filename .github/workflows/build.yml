@@ -55,7 +55,12 @@ jobs:
 
   release:
     needs: verify-and-package
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    # Bootstrap the first release only from the reviewed parent and explicit release commit.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.publish) ||
+       (github.event_name == 'push' && github.event.before == '4c44ea4f8f9b3447dde0c0685fe0c260766b622d' &&
+        github.event.head_commit.message == 'Publish v0.3.7'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -75,6 +80,7 @@ jobs:
           zip=${packages[0]}
           [[ $zip =~ ^dist/WbPet-script-([0-9]+\.[0-9]+\.[0-9]+)-win-x64\.zip$ ]]
           version=${BASH_REMATCH[1]}
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then [[ "$version" == 0.3.7 ]]; fi
           [[ $(sha256sum "$zip" | cut -d' ' -f1) == "$(cat "$zip.sha256" | tr -d '\r\n')" ]]
           [[ $(unzip -p "$zip" MANIFEST.json | jq -r .version) == "$version-script" ]]
           gh release create "v$version" "$zip" "$zip.sha256" --repo "$GITHUB_REPOSITORY" \

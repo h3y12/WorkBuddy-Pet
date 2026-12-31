@@ -2,7 +2,7 @@
   "version": "0.3.7-script",
   "files": {
     ".gitattributes": "dd2663fd66164abe9d22c28dcf0c7e1ea2cf66ed037d0831145a2557e6ffa4a2",
-    ".github/workflows/build.yml": "ea53a933d6f9ee1cec7f8b09381757e24567bac0e0e4ba91f8279e1d87ced2aa",
+    ".github/workflows/build.yml": "7aba7a0aba7e0fef3a4c9f64750337b5d1157fe3d2ea3252963b3295cdf5bf33",
     ".gitignore": "31b3fc4e68a25c4dba12bb948a0a3d4e22f4de8e08354c0b644e138720cce2f1",
     "app/Assets/mascot.png": "23bb1a0d2cb9264b05be8024435d6f83f39560201909caf1f07a45f413bc6ab7",
     "app/Assets/pet.ico": "225e1b687663d2c28dc1ca2c38b3dc64e3ea47eb0b643b3f6f3bb5a817a66b2d",
