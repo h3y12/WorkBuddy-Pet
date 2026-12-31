@@ -44,4 +44,6 @@ runtime\python.exe -I -S tools\package.py
 
 修改代码后，运行打包命令刷新 MANIFEST.json；启动器会拒绝校验不匹配的源文件。随后退出旧桌宠，从 Start.vbs 重新启动以部署新版。Make-Shortcut.ps1 是可选的原地运行入口，直接指向当前目录。
 
-GitHub Actions 使用同一套随包运行时执行测试，再产出公开 ZIP 供下载。项目不包含本机 WorkBuddy 数据库、账号数据或运行日志。
+正式版请到 [Releases](https://github.com/h3y12/WorkBuddy-Pet/releases) 下载带有 `win-x64.zip` 后缀的完整包。若尚无正式版，可从 [Actions](https://github.com/h3y12/WorkBuddy-Pet/actions/workflows/build.yml) 最近成功的构建下载临时产物（保留 30 天）。完整包自带 Python，首次启动也无需联网。
+
+维护者可在 Actions → script-win-x64 → Run workflow 选择 main，勾选 Publish 后运行。测试和打包通过后，工作流核对 ZIP 的 SHA256 和版本号，发布对应的版本标签、完整包与校验文件。日常推送只做验证，已发布版本不会自动覆盖。

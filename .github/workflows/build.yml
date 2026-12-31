@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified Windows ZIP as a GitHub Release from main
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,7 +18,9 @@ jobs:
   verify-and-package:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Read-only collector and worker regressions
         shell: powershell
         run: |
@@ -37,10 +44,39 @@ jobs:
           if (Test-Path app/Assets/mascot.local.png) { throw 'Private artwork must not be committed.' }
           & runtime/python.exe -I -S tools/package.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          if-no-files-found: error
           name: WbPet-script-win-x64
           path: |
             dist/*.zip
             dist/*.zip.sha256
           retention-days: 30
+
+  release:
+    needs: verify-and-package
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: WbPet-script-win-x64
+          path: dist
+      - name: Verify and publish versioned assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          packages=(dist/*.zip)
+          [[ ${#packages[@]} == 1 ]]
+          zip=${packages[0]}
+          [[ $zip =~ ^dist/WbPet-script-([0-9]+\.[0-9]+\.[0-9]+)-win-x64\.zip$ ]]
+          version=${BASH_REMATCH[1]}
+          [[ $(sha256sum "$zip" | cut -d' ' -f1) == "$(cat "$zip.sha256" | tr -d '\r\n')" ]]
+          [[ $(unzip -p "$zip" MANIFEST.json | jq -r .version) == "$version-script" ]]
+          gh release create "v$version" "$zip" "$zip.sha256" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "WorkBuddy 桌宠 v$version" \
+            --notes "Windows x64。下载 WbPet-script-$version-win-x64.zip，完整解压后双击 Start.vbs。已包含 Python 运行时，可离线启动。"

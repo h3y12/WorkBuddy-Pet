@@ -2,7 +2,7 @@
   "version": "0.3.7-script",
   "files": {
     ".gitattributes": "dd2663fd66164abe9d22c28dcf0c7e1ea2cf66ed037d0831145a2557e6ffa4a2",
-    ".github/workflows/build.yml": "04e1dc4f952b78fb20e7d2617585dfa3a34f28212e16589ff2bb74a6848325b7",
+    ".github/workflows/build.yml": "ea53a933d6f9ee1cec7f8b09381757e24567bac0e0e4ba91f8279e1d87ced2aa",
     ".gitignore": "31b3fc4e68a25c4dba12bb948a0a3d4e22f4de8e08354c0b644e138720cce2f1",
     "app/Assets/mascot.png": "23bb1a0d2cb9264b05be8024435d6f83f39560201909caf1f07a45f413bc6ab7",
     "app/Assets/pet.ico": "225e1b687663d2c28dc1ca2c38b3dc64e3ea47eb0b643b3f6f3bb5a817a66b2d",
@@ -15,7 +15,7 @@
     "LICENSE": "2410903019ffcf1e6d2f05790fc4bda014a40e525eeddd8a4f756a573b8ecaa4",
     "Make-Shortcut.ps1": "8e20225fc4147b25f4872f10aaac7fe712b17101de200c3046be6cd0b3bdff99",
     "NOTICE.md": "22c29ed953f826d3946bf2581a5f10565bde5fcd8fc829d8d574bf424779b766",
-    "README.md": "e99ebf9db78f92e3964ebc7c2daf34c23105212a8f09ca744adb00c8550288ad",
+    "README.md": "5a7d65ad1a70a25763e1f9b47bed61d4143a8cc12b5d81d4c3c767ebf80e5470",
     "runtime/DLLs/_ctypes.pyd": "822593944564ef4445bba3b472b64161dfa2444c1dc38ff21d576bdf9669bb72",
     "runtime/DLLs/_socket.pyd": "40077141f02345aa0b5e7508571cf003706b585f5a93f49dc43a166d6e5a005e",
     "runtime/DLLs/_sqlite3.pyd": "84853d3b85657911d672a19b55882372729a26839c5128617a19c98482b616f2",
